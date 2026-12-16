@@ -22,7 +22,6 @@ keywords: Java,  Design Patterns
 package com.czff.study.designmodel.proxy;
 
 /**
- * @author cuidi
  * @date 2020/12/23 15:28
  * @description 目标对象接口
  */
@@ -38,7 +37,6 @@ public interface HelloService {
 package com.czff.study.designmodel.proxy;
 
 /**
- * @author cuidi
  * @date 2020/12/23 16:02
  * @description 目标对象
  */
@@ -60,7 +58,6 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 
 /**
- * @author cuidi
  * @date 2020/12/29 10:43
  * @description jdk动态代理
  */
@@ -96,7 +93,6 @@ public class JdkDynamicProxyHandler implements InvocationHandler {
 package com.czff.study.designmodel.proxy;
 
 /**
- * @author cuidi
  * @date 2020/12/23 16:08
  * @description 反射是动态代理的一种实现方式。
  * 1、JDK动态代理：java.lang.reflect 包中的Proxy类和InvocationHandler接口提供了生成动态代理类的能力。
