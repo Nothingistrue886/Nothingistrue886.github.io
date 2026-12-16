@@ -171,7 +171,7 @@ spring:
 
 Linux 环境变量区分大小写。如果镜像 `Dockerfile` 里定义的是小写变量（如 `ENV app_profile=dev`），容器里就没有大写的 `SPRING_PROFILES_ACTIVE`。
 
-进容器核对真实环境时，用下面两条命令最准（进容器和查看 Pod 配置的常用命令可参考 [常用的 kubectl 排障命令]({{ site.url }}/2026/10/26/k8s-ops-cheatsheet/)）：
+进容器核对真实环境时，用下面两条命令最准（进容器和查看 Pod 配置的常用命令可参考 [常用的 kubectl 排障命令]({{ site.url }}/posts/k8s-ops-cheatsheet/)）：
 
 ```bash
 # 忽略大小写查环境变量
