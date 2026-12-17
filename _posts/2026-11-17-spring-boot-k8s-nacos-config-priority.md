@@ -12,8 +12,6 @@ keywords: Spring Boot, Nacos, Kubernetes, Docker, JAVA_OPTS, 配置优先级
 1. 看启动脚本和部署配置时的疑问：在容器平台的 `JAVA_OPTS` 里配 `-DSPRING_PROFILES_ACTIVE=prod` 能不能改掉镜像原本的 Profile？同样写在 `JAVA_OPTS` 里的 `-DNACOS_*` 为什么又能生效？
 2. 在 `dev` 环境实际遇到的困惑：在 Nacos 里给业务包配了 `DEBUG` 日志，但容器 JVM 启动参数里明明写了 `-Dlogging.level.root=info`（优先级高于 Nacos），控制台还是在刷 MyBatis 的 SQL 日志。
 
-顺着这两个问题，把 CI 打包、`Dockerfile`、启动脚本、容器环境变量、JVM `JAVA_OPTS`、Nacos 和 `application.yml` 的生效顺序完整捋了一遍。
-
 先说结论：`--spring.profiles.active` 的优先级高于 `-D`，所以 `-DSPRING_PROFILES_ACTIVE` 改不掉 Profile；配置优先级只对同一个 Key 生效，`root` 和具体业务包不是同一个 Key，日志框架按具体包名优先于 `root`，所以 `-Dlogging.level.root=info` 压不住 Nacos 里单独配的 `DEBUG`。
 
 > 本文结论基于 `Spring Boot 3.2.x` + `Spring Cloud Alibaba 2023.x`（使用 `spring.config.import` 机制导入 Nacos 配置）。
@@ -61,8 +59,6 @@ java -javaagent:/opt/skywalking/agent/skywalking-agent.jar -Dskywalking.agent.se
 
 # 二、6 层配置优先级
 
-当同一个配置项在多个地方同时出现时，越靠近最终运行命令、越在外部注入的配置，优先级越高。
-
 在容器化部署场景下，日常接触最多的 6 层配置源（`PropertySource`）从高到低排序如下：
 
 | 优先级 | 配置来源 | 典型写法 / 位置 | 说明 |
@@ -83,9 +79,7 @@ java -javaagent:/opt/skywalking/agent/skywalking-agent.jar -Dskywalking.agent.se
 
 # 三、为什么 `-DSPRING_PROFILES_ACTIVE` 失效，`-DNACOS_*` 却生效
 
-在容器平台的 `JAVA_OPTS` 里同时配了 `-DSPRING_PROFILES_ACTIVE=prod` 和 `-DNACOS_SERVER_ADDR=nacos.internal:8848`，前者改不掉环境，后者却能连上 Nacos。用不用把大写的 `-DNACOS_*` 改成小写？
-
-**结论是不需要改小写。** 这两个 `-D` 之所以结果不同，是因为 Spring 绑定配置时分两步走：**先按属性源优先级找到第一个命中的配置源（PropertySource），再对命中的那个属性值做占位符解析（Placeholder Resolution）**：
+Spring 绑定配置时分两步：**先按属性源优先级找到第一个命中的配置源（PropertySource），再对命中的属性值做占位符解析（Placeholder Resolution）**。同样写在 `JAVA_OPTS` 里的两个 `-D` 结果不同，原因就在这两步的落点不一样：
 
 ```text
 【例子 A：查 spring.profiles.active 时，-DSPRING_PROFILES_ACTIVE=prod 为什么输了？】
@@ -98,8 +92,9 @@ java -javaagent:/opt/skywalking/agent/skywalking-agent.jar -Dskywalking.agent.se
 【例子 B：查 spring.cloud.nacos.config.server-addr 时，-DNACOS_SERVER_ADDR 为什么赢了？】
   步骤 1（按优先级找属性源）：第 1~4 名均未配置该属性 → 一路落到第 5 名 application-prod.yml
                              → 命中值 ${NACOS_SERVER_ADDR:192.0.2.10:8848}
-  步骤 2（解析占位符）：       按第 1~6 名顺序找 NACOS_SERVER_ADDR 的值
+  步骤 2（解析占位符）：       按第 1~6 名顺序找 NACOS_SERVER_ADDR（命令行 > -D > env）
                              → 命中第 2 名 JAVA_OPTS 里的 -DNACOS_SERVER_ADDR=...
+                             → 若各层都未配置，才回退使用冒号后的默认值 192.0.2.10:8848
                              ↓
                           【结果：替换成功，连上目标 Nacos】
 ```
@@ -108,12 +103,8 @@ java -javaagent:/opt/skywalking/agent/skywalking-agent.jar -Dskywalking.agent.se
 
 假设拿了一个 `dev` 镜像（镜像内 `app_profile=dev`），想在 `JAVA_OPTS` 里加 `-DSPRING_PROFILES_ACTIVE=prod` 切到生产配置：
 
-1. **先按优先级找属性源**（在第 1 名直接命中）：
-   启动脚本 `entrypoint.sh` 末尾挂着**第 1 名**的 `--spring.profiles.active=dev`。Spring 从高到低查找 `spring.profiles.active` 时，在第 1 层就已经拿到字面量 `dev` 并返回，根本不会继续往下读**第 6 名** `application.yml` 里的 `${SPRING_PROFILES_ACTIVE:local}`。
-2. **第 2 名也没直接生效的原因**：
-   Spring 原生识别的 JVM 系统属性名是小写的 `-Dspring.profiles.active`，大写的 `SPRING_PROFILES_ACTIVE` 原生是给第 3 名操作系统环境变量做宽松绑定用的。写进 `JAVA_OPTS` 的 `-DSPRING_PROFILES_ACTIVE=prod` 只能靠底包里的 `${SPRING_PROFILES_ACTIVE:local}` 占位符中转，而底包已经被第 1 名压住了；哪怕换成标准小写的 `-Dspring.profiles.active=prod`，它也只排在第 2 名，依然盖不住第 1 名的命令行参数。
-
-- **解决办法**：不要在 `JAVA_OPTS` 里加 `-DSPRING_PROFILES_ACTIVE`。正道是构建并部署对应环境的 `prod` 镜像；如果临时必须在容器平台切换环境，应该去容器环境变量 `env:` 里覆盖启动脚本读取的 `app_profile: prod`，让第 1 名 `--spring.profiles.active=$app_profile` 本身变成 `prod`。
+- 除了被第 1 名 `--spring.profiles.active=dev` 直接截住，`-DSPRING_PROFILES_ACTIVE` 本身在第 2 名也不会直接生效：Spring 原生识别的 JVM 系统属性名是小写的 `-Dspring.profiles.active`，大写的 `SPRING_PROFILES_ACTIVE` 原生是给第 3 名操作系统环境变量做宽松绑定用的。写进 `JAVA_OPTS` 的大写形式只能靠底包 `application.yml` 里的 `${SPRING_PROFILES_ACTIVE:local}` 中转，而底包已被第 1 名压住；哪怕换成标准小写的 `-Dspring.profiles.active=prod`，它也只排在第 2 名，依然盖不住第 1 名的命令行参数。
+- **解决办法**：不要在 `JAVA_OPTS` 里加 `-DSPRING_PROFILES_ACTIVE`。正道是构建并部署对应环境的 `prod` 镜像；临时必须在容器平台切换环境时，去容器环境变量 `env:` 里覆盖启动脚本读取的 `app_profile: prod`，让第 1 名 `--spring.profiles.active=$app_profile` 本身变成 `prod`。
 
 ## 2. 为什么 `-DNACOS_SERVER_ADDR` 和 `-DNACOS_NAMESPACE` 能生效
 
@@ -133,10 +124,7 @@ spring:
         group: ${NACOS_GROUP:DEFAULT_GROUP}
 ```
 
-1. **先按优先级找属性源**：查找 `spring.cloud.nacos.config.server-addr` 时，因为第 1~4 名都没有直接配置这个完整属性名，Spring 一路往下落到**第 5 名** `application-prod.yml`，命中值 `${NACOS_SERVER_ADDR:192.0.2.10:8848}`。
-2. **再解析该值里的占位符**：发现命中值包含 `${...}` 后，Spring 再按优先级查找 `NACOS_SERVER_ADDR`：命令行 `--`（第 1 名）＞ `JAVA_OPTS` 里的 `-D`（**第 2 名**）＞ 容器 `env`（第 3 名）＞ 冒号后的默认值 `192.0.2.10:8848`。配在 `JAVA_OPTS` 里的 `-DNACOS_SERVER_ADDR` 直接胜出，完成替换并连上目标 Nacos。
-3. **为什么不用改成小写**：
-   大写的 `-DNACOS_SERVER_ADDR` 是配合 YAML 里的 `${NACOS_SERVER_ADDR}` 占位符使用的自定义变量名，简短好记；如果改成小写直接覆盖属性，必须写成完整的 Spring 标准属性名 `-Dspring.cloud.nacos.config.server-addr=...`，没有必要。
+- **不用改成小写**：大写的 `-DNACOS_SERVER_ADDR` 是配合 YAML 里 `${NACOS_SERVER_ADDR}` 占位符使用的自定义变量名，简短好记；如果改用小写直接覆盖属性，就必须写完整的 Spring 标准属性名 `-Dspring.cloud.nacos.config.server-addr=...`，没有必要。
 
 > **安全提示**：如果把 `-DNACOS_PASSWORD=...` 直接写在 `JAVA_OPTS` 里，进容器执行 `ps aux` 时进程参数里会看到明文密码。对安全敏感的环境，可将账密放在容器 `env`（或 K8s Secret）里注入，YAML 里的 `${NACOS_PASSWORD}` 同样能作为第 3 名读取到。
 
@@ -145,7 +133,7 @@ spring:
 - **占位符名字差一个符号，会静默退回默认值**：
   `${NACOS_NAMESPACE:order-ns}` 是精确匹配字符串名字的。如果 YAML 里是下划线 `NACOS_NAMESPACE`，而在 `JAVA_OPTS` 里写成了中划线 `-DNACOS-NAMESPACE=new-ns`，Spring 匹配不上名字，不会报错，而是直接退回使用冒号后面的默认值 `order-ns`。
 - **跨环境混用镜像与参数**：
-  如果部署的是 `dev` 镜像（加载 `application-dev.yml`），但在 `JAVA_OPTS` 里配了生产的 `-DNACOS_SERVER_ADDR` 和 `-DNACOS_NAMESPACE`，只要 `application-dev.yml` 里也写了同名的 `${NACOS_*}` 占位符（没有把地址写死成字面量），**它依然会连上生产的 Nacos**。因为第 2 名的 `-D` 照样会把 `application-dev.yml` 里的占位符全部替换成生产地址。为了避免容器显示 `dev` 实际却连着 `prod` 造成误判，发版时还是应该使用对应环境的镜像。
+  部署 `dev` 镜像（加载 `application-dev.yml`）但在 `JAVA_OPTS` 里配了生产的 `-DNACOS_SERVER_ADDR` 和 `-DNACOS_NAMESPACE` 时，只要 `application-dev.yml` 用的是同名 `${NACOS_*}` 占位符、没有把地址写死成字面量，第 2 名的 `-D` 就会把占位符全部替换掉，**应用依然会连上生产的 Nacos**。为了避免容器显示 `dev` 实际却连着 `prod` 造成误判，发版还是应该使用对应环境的镜像。
 
 # 四、为什么 `-Dlogging.level.root=info` 压不住 SQL `DEBUG`
 
@@ -158,7 +146,6 @@ root (被 -D 设为 INFO)
       └── com.example.order.mapper (继承父包 DEBUG → 持续打印 SQL)
 ```
 
-- `-Dlogging.level.root=info` 只管最顶层的 `root`，管不住下面单独配置了 `DEBUG` 的业务包或 Mapper 包。
 - 哪怕 Nacos 里没有写任何 `logging.level` 配置，由于**按 Key 穿透**，底层 `application.yml` 里遗留的 `com.example.order: DEBUG` 仍然会穿透生效。
 - **解决办法**：先确认 `DEBUG` 配在底包还是 Nacos——如果写死在底包 `application.yml` 里，直接删掉；如果配在 Nacos 里，直接在对应环境的 Nacos 控制台把该业务包或 Mapper 包调成 `INFO`（如 `logging.level.com.example.order.mapper: INFO`）。各环境日志级别统一收进 Nacos 后，Spring Cloud Alibaba 配合 Spring Cloud 的 `LoggingRebinder` 支持修改 `logging.level.*` 动态生效，排查问题时临时调成 `DEBUG`、查完调回即可，无需改包或重启。
 
@@ -187,11 +174,9 @@ ps aux | grep java
 
 # 六、Spring 如何加载 `application-{profile}.yml`
 
-拿到 `--spring.profiles.active=prod` 后，Spring Boot 按以下规则加载环境配置：
-
-- **按命名约定自动加载**：Spring 确定激活的 Profile 是 `prod` 后，按 `application-{profile}.yml` 的命名约定去 `classpath` 下加载 `application-prod.yml`。
+- **按命名约定自动加载**：确定激活的 Profile 是 `prod`（如 `--spring.profiles.active=prod`）后，Spring 按 `application-{profile}.yml` 命名约定去 `classpath` 下加载 `application-prod.yml`。
 - **环境专属文件不能再设 Profile**：`application-prod.yml` 里不写 `spring.profiles.active`，一是因为因果顺序（必须先确定 Profile 是 `prod`，才会去打开 `application-prod.yml`），二是因为 **Spring Boot 2.4+ 明确禁止在环境专属文件**（`application-{profile}.yml`）中再次设置 `spring.profiles.active`，否则启动会直接抛 `InvalidConfigDataPropertyException` [2]。
-- **底包保留默认 Profile 的作用**（`active: ${SPRING_PROFILES_ACTIVE:local}`）：在容器里确实没用上。因为启动脚本末尾的第 1 名（`--spring.profiles.active=prod`）已经定死了环境，第 6 名 `application.yml` 里的这行配置不管算出来是什么都会被忽略。保留它的作用是：**在本地用 IDE 直接点 Run 启动时**（不走容器的 `entrypoint.sh`），没人传命令行参数，它会自动回退激活 `local`，去加载 `application-local.yml`，进而连上本地联调专用的 Nacos 命名空间。
+- **底包保留默认 Profile 的作用**（`active: ${SPRING_PROFILES_ACTIVE:local}`）：容器里它被第 1 名命令行参数压住用不上，留着是为了**本地 IDE 直接点 Run 启动时**（不走容器的 `entrypoint.sh`），自动回退激活 `local`，加载 `application-local.yml` 连上本地联调专用的 Nacos 命名空间。
 
 # 参考资料
 
