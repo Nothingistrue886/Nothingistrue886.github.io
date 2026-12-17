@@ -3,15 +3,15 @@ layout: post
 title: 超时配成 -1，一条顺序消费队列是如何静默卡死的
 slug: http-timeout-minus-one-orderly-mq-hang
 categories: [架构与网络]
-description: 复盘单分区顺序消费停滞且零报错的排查过程，拆解 RestClient 超时设成 -1 如何清空默认值退回无限等待、顺序消费锁的放大效应，以及 WebClient 默认超时盲区
+description: 复盘单分区顺序消费停滞且零报错的排查过程，拆解 RestClient 超时设成 -1 如何清空默认值退回无限等待、顺序消费锁的放大效应
 keywords: HTTP 超时, socketTimeout, RocketMQ, 顺序消费, Elasticsearch, WebClient
 ---
 
 订单索引同步服务 `demo-order-sync` 的 `ORDER_EVENT_TOPIC` 出现单分区堆积：8 条队列里 7 条正常，唯独 `Queue 3` 消费位点停滞了一天多，积压了几千条消息。同一实例上其他队列照常运转，业务日志和错误日志里一条 `ERROR` 也没有，Pod 也没重启。
 
-追下来，根因是两件事叠加：Elasticsearch 客户端回调里把超时写成了 `-1`，清空了框架默认超时并退回成无限等待；加上消费端启用了 `ORDERLY` 顺序消费，一次在途网络闪断把整条队列锁死了。
+追下来，判断是两件事叠加：Elasticsearch 客户端回调里把超时写成了 `-1`，清空了框架默认超时并退回成无限等待；加上消费端启用了 `ORDERLY` 顺序消费，一次在途网络闪断把整条队列锁死了。
 
-> 本文结论基于 `Java 21`、`Spring Boot 3.2.x`、`Elasticsearch Java Client 8.10.x / 8.11.x`（底层 `elasticsearch-rest-client` 使用 Apache `HttpAsyncClient` 与 `RequestConfig`）、`rocketmq-spring-boot-starter 2.3.x` 与 `Spring WebClient`（Reactor Netty `HttpClient`）。不同版本默认值和实现可能有差异，以实际依赖版本为准。
+> 本文结论基于 `Java 21`、`Spring Boot 3.2.x`、`Elasticsearch Java Client 8.10.x / 8.11.x`（底层 `elasticsearch-rest-client` 使用 Apache `HttpAsyncClient` 与 `RequestConfig`）、`rocketmq-spring-boot-starter 2.3.x` 与 `Spring WebClient`（Reactor Netty）。不同版本默认值和实现可能有差异，以实际依赖版本为准。
 
 ## 排查过程
 
@@ -20,9 +20,9 @@ keywords: HTTP 超时, socketTimeout, RocketMQ, 顺序消费, Elasticsearch, Web
 1. 处理 `Queue 3` 的消费线程在打完一行查询 Elasticsearch 的日志后，彻底断了后续——没有返回、没有耗时、也没有任何异常栈；
 2. 就在不到 1 秒后，同一个 Pod 的另一条线程报了 MySQL `Communications link failure`。
 
-第二条报错印证了这个 Pod 在那一秒刚经历过一次瞬时网络闪断。MySQL 连接有超时和断连检测，立刻报错恢复了；同一秒停在 Elasticsearch 查询上的那条线程，却再也没动过。顺着查询代码往下查，才看到客户端把超时全写成了 `-1`。明确不是毒消息或业务死循环后，配合运维重建持有该队列的 Pod 释放连接和队列锁，积压几分钟内就消化完了。
+第二条报错说明这个 Pod 在那一秒很可能经历了一次瞬时网络闪断。MySQL 连接有超时和断连检测，立刻报错恢复了；同一秒停在 Elasticsearch 查询上的那条线程，却再也没动过。顺着查询代码往下查，才看到客户端把超时全写成了 `-1`。配合运维重建持有该队列的 Pod、释放连接和队列锁后，积压几分钟内就消化完了。卡住的位点能正常走过去，说明不像是毒消息。
 
-这次因为 ES 查询前后刚好有日志，又有同秒的 MySQL 报错交叉印证，靠日志和代码就把根因锁死了，所以重启前没有进容器抓线程栈。复盘下来，如果下次卡在没打日志的位置，重启前还是值得先留一份线程栈（`jcmd` / `jstack`）再删 Pod，免得现场随进程一起丢失。
+日志、同秒的 MySQL 报错和代码里的 `-1` 都指向这里。不过重启前没有抓线程栈，缺一份直接证据，重启后恢复本身也证明不了原因。
 
 ## 为什么设成 `-1` 会变成无限等待
 
@@ -52,13 +52,9 @@ RestClientBuilder 预设 (connect=1s, socket=30s)
   └─ connectionRequestTimeout = -1 ──► 折算为 0，LeaseRequest deadline = Long.MAX_VALUE
 ```
 
-瞬时网络闪断发生时，已发往 ES 的请求刚好在途，对端或中间网络断开了连接但本端没收到 `FIN` / `RST`（TCP 半开连接）。在 `soTimeout = 0` 下，异步 I/O 线程既收不到响应也不会触发超时回调，上层同步等待结果的线程就会永远阻塞在 `CountDownLatch.await()` 上。
+瞬时网络闪断发生时，已发往 ES 的请求刚好在途，对端或中间网络断开了连接但本端没收到 `FIN` / `RST`（TCP 半开连接）。在 `soTimeout = 0` 下，异步 I/O 线程既收不到响应也不会触发超时回调，上层同步等待结果的线程就会永远阻塞在 `client.execute(...).get()` 上。
 
-### 这种事概率大吗
-
-单看某一次请求，概率确实很小——必须刚好撞上“请求已发出在等回包”和“链路静默断开且无 FIN/RST”同时发生。
-
-但线上环境长期运行，云网络瞬时抖动、NAT/conntrack 表项回收、负载均衡切换、ES 节点重启或长 GC 隔三差五就会出现，早晚会撞上一次。真正要命的不是概率大小，而是**撞上之后它永远不会自愈**。
+单次请求撞上的概率很小，但线上网络抖动、连接回收、节点重启时有发生。问题在于一旦撞上，它不会自愈。
 
 ### 三个超时分别管哪一段
 
@@ -91,7 +87,7 @@ RestClient restClient = RestClient.builder(new HttpHost("es.internal", 9200, "ht
 
 ## 为什么卡一条消息会锁死整条队列
 
-如果是并发消费（`CONCURRENTLY`），一个消费线程卡死了，同进程线程池里其余线程还能继续拉取和消费同一队列的后续消息，甚至很难立刻察觉。
+如果是并发消费（`CONCURRENTLY`），一个线程卡住后，其他线程短期内还能消费同一队列的后续消息。但提交位点会停住，跨度过大还会触发流控，只是影响不像顺序消费这么直接。
 
 但这里用的是顺序消费（`ORDERLY`）。RocketMQ 的 `ConsumeMessageOrderlyService` 为了保证同队列消息严格串行，在消费前会先抢 Broker 端队锁，再拿消费端本地的 `MessageQueueLock` [4]：
 
@@ -110,50 +106,29 @@ Queue 3: [M1] [M2] [M3] [M4] ...
 - 监控告警必须做到**单队列粒度**的 Lag 或位点停滞检测，只盯 Topic 总积压，单分区卡死在早期很容易被大盘淹没；
 - 另外检查一下消费入口的反序列化逻辑：如果对坏消息没做 `try-catch` 兜底日志并跳过/转死信，顺序消费的无限重试同样会把整条队列堵死。
 
-## WebClient 默认也没有响应超时
+## 同链路上的 WebClient 超时
 
-顺着这条顺序消费链路往后看，下游 HTTP 调用用的是 `Spring WebClient`（底层 Reactor Netty `HttpClient`），没有显式配超时，末尾又直接用了无参 `.block()` 同步拿结果。按 Reactor Netty 文档，`responseTimeout` 默认本身就不设置，而补超时时也不能只补这一个 [3]：
-
-1. `responseTimeout` 只在请求发出后生效，不管 TCP 建连；建连由 `ChannelOption.CONNECT_TIMEOUT_MILLIS` 单独控制（默认 30 秒，内网调用通常需要手动收窄）；
-2. 流式 / SSE 响应每收到一个分片就会重置读超时，上游只要慢速滴答发包，就能拖出极长耗时；
-3. 无参 `.block()` 本身没有总时长上限，一旦前面有阶段漏网，消费线程照样挂死。
-
-**解决办法**：补齐建连超时、读写空闲超时，并在响应式链上加整次调用的总墙钟上限 `.timeout(Duration)`：
+同一链路里的下游调用用的是 `WebClient`，没配超时，末尾直接无参 `.block()`。它不是这次事故的原因，但同样可能把消费线程挂住。Reactor Netty 默认不设 `responseTimeout` [3]，建连超时默认 30 秒。最简单的兜底是给整次调用加总时长上限：
 
 ```java
-// 示意，非生产完整实现（建连 + 响应/读写空闲 + 整次调用总超时）
-HttpClient httpClient = HttpClient.create()
-        .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 3_000)
-        .responseTimeout(Duration.ofSeconds(10))
-        .doOnConnected(conn -> conn
-                .addHandlerLast(new ReadTimeoutHandler(10, TimeUnit.SECONDS))
-                .addHandlerLast(new WriteTimeoutHandler(5, TimeUnit.SECONDS)));
-
-WebClient webClient = WebClient.builder()
-        .clientConnector(new ReactorClientHttpConnector(httpClient))
-        .build();
-
 String body = webClient.post()
         .uri("https://nothingistrue886.github.io/api/v1/orders/check")
         .bodyValue(request)
         .retrieve()
         .bodyToMono(String.class)
-        .timeout(Duration.ofSeconds(20)) // 兜住建连 + 传输 + 流式收包的总耗时
+        .timeout(Duration.ofSeconds(20)) // 整次调用的总上限
         .block();
 ```
 
-## 小结
+## 下次注意
 
-| 环节 | 容易漏掉的点 | 正确做法 |
-| :--- | :--- | :--- |
-| ES / Apache HttpClient | 回调里写 `-1` 清空了框架自带默认值 | 显式设置 `connect` / `socket` / `connectionRequest` 三个有限值 |
-| WebClient (Reactor Netty) | 未显式配超时，末尾无参 `.block()` | 补 `CONNECT_TIMEOUT_MILLIS`、读写超时和 `.timeout(Duration)` 总上限 |
-| 顺序消费入口 | 只看 Topic 总 Lag；反序列化无异常兜底 | 补单队列停滞告警；坏消息记日志跳过或转死信 |
-| 线上卡死止血 | 重启前未留线程栈，遇无日志卡死时缺少现场 | 必要时先留一份线程栈再重启 Pod |
+1. 所有外部调用都设明确的超时，别用 `-1` 覆盖框架默认值。
+2. 顺序消费要按单队列监控位点停滞，坏消息要能记录后跳过或转死信。
+3. 重启前先用 `jstack` 或 `jcmd` 留一份线程栈。
 
 ## 参考资料
 
 - [1] [Apache HttpClient — RequestConfig Javadoc](https://hc.apache.org/httpcomponents-client-4.5.x/current/httpclient/apidocs/org/apache/http/client/config/RequestConfig.html)（`-1` 与 `0` 的超时语义说明）
 - [2] [Elasticsearch Java API Client — Connecting & RestClient Configuration](https://www.elastic.co/guide/en/elasticsearch/client/java-api-client/8.11/connecting.html)（`RestClientBuilder` 默认超时与 `setRequestConfigCallback` 说明）
-- [3] [Reactor Netty Reference Guide — HttpClient Timeout](https://projectreactor.io/docs/netty/release/reference/http-client.html#http-client-timeout)（`CONNECT_TIMEOUT_MILLIS`、`responseTimeout` 与 `ReadTimeoutHandler` 说明）
+- [3] [Reactor Netty Reference Guide — HttpClient Timeout](https://projectreactor.io/docs/netty/release/reference/http-client.html)（建连超时与 `responseTimeout` 默认值说明）
 - [4] [Apache RocketMQ Documentation — FIFO / Orderly Message](https://rocketmq.apache.org/docs/featureBehavior/03fifomessage/)（顺序消息队列锁与串行消费机制）
