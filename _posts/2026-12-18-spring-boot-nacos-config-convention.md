@@ -7,7 +7,7 @@ description: 梳理多环境配置全部收归 Nacos 的目录结构与切换约
 keywords: Spring Boot, Nacos, 多环境配置, optional, Active Profiles
 ---
 
-以前每个 `application-*.yml` 里都各塞了一套数据源、Redis、MQ 和业务开关，本地想在 `local` 和 `dev` 之间切换联调时，总得手动改配置文件再改回去，稍不留神就把临时修改提交进了 Git；线上也一直担心 Nacos 漏配某一项后，静默回退到底包里的测试配置。
+以前每个 `application-*.yml` 里都各塞了一套数据源、Redis、MQ 和业务开关，本地想在 `local` 和 `dev` 之间切换联调时，总得手动改配置文件再改回去，稍不留神就把临时修改提交进了 Git；线上也一直担心 Nacos 漏配某一项后，静默回退到 Jar 包里残留的本地或测试环境配置。
 
 现在所有环境的业务配置统一放在 Nacos，包内只保留公共底座和各环境的 Nacos 入口。启动命令与配置优先级见前一篇 [Spring Boot 容器化启动命令与配置优先级笔记]({{ site.url }}/posts/spring-boot-k8s-nacos-config-priority/)，这篇记录文件拆分、本地切换与去掉 `optional:` 后的实测表现。
 
@@ -41,7 +41,7 @@ spring:
     active: ${SPRING_PROFILES_ACTIVE:local}
 ```
 
-底包不含任何环境的数据库、Redis、MQ 地址、账密或业务 `DEBUG` 日志，因此不会发生「Nacos 漏配后回退到测试库」。本地忘了选 Profile 时会回退去连 `local` Nacos，后果可控；生产启动脚本仍必须显式传入 `--spring.profiles.active`，避免漏传时回退到 `local`。
+包内 `application.yml` 不含任何环境的数据库、Redis、MQ 地址、账密或业务 `DEBUG` 日志，因此不会发生「Nacos 漏配后回退到本地或测试环境配置」。本地忘了选 Profile 时会回退去连 `local` Nacos，后果可控；生产启动脚本仍必须显式传入 `--spring.profiles.active`，避免漏传时回退到 `local`。
 
 ## 2. `application-{env}.yml`：只做 Nacos 入口
 
@@ -122,9 +122,9 @@ DataId 不存在 (CONFIG_NOT_FOUND) ──► 清空快照，返回空内容 nul
 
 在这几组测试中，去掉 `optional:` 后，密码错误会在配置导入阶段直接阻止启动；DataId 不存在、网络不可达且没有本地快照时，客户端返回的是 `null`，导入阶段仍会继续；其他异常场景本文未做实测。同时需要区分两种漏配：DataId 不存在是**整份配置没拿到**，而配置项漏配是**配置文件已正常加载但少了某个 Key**——两者都拦不住导入阶段，都需要靠后面的启动期校验来兜底。
 
-## 空底包还不够，关键配置要加启动期强校验
+## 光靠包内不留环境配置还不够，关键配置要加启动期校验
 
-空底包虽然能防止回退到测试库，但**“拉不到配置就启动失败”只对会做强校验的组件成立**：
+包内 `application.yml` 不留环境配置，只能保证“拉不到 Nacos 配置时没有旧配置可回退”，但不保证应用会因此起不来——数据源缺 `url` 会报错，下面这些情况却可能照常启动：
 
 - Redis 没配 `host` 时默认连 `localhost:6379` 且是懒连接，启动时不一定报错；
 - classpath 里如果带了 H2 等嵌入式库，数据源可能会自动配成内存库，不会报缺少 `url`；
@@ -152,7 +152,7 @@ public class DemoCoreProperties {
 
 # 小结
 
-各环境的业务配置统一放在 Nacos，启动模块只保留极简公共底座和各环境的连接入口，生产环境显式指定 Profile；本地切环境只改 Active Profiles（连共享环境注意防抢 MQ 与定时任务）。去掉 `optional:` 在实测中只拦得住鉴权类导入异常，真正防止空配置或漏配带病起服的，是空底包加关键配置的启动期强校验。
+各环境的业务配置统一放在 Nacos，启动模块只保留极简公共底座和各环境的连接入口，生产环境显式指定 Profile；本地切环境只改 Active Profiles（连共享环境注意防抢 MQ 与定时任务）。去掉 `optional:` 在实测中只拦得住鉴权类导入异常，真正防止空配置或漏配带病起服的，是包内不留环境配置，再配合关键配置的启动期强校验。
 
 # 参考资料
 
