@@ -45,8 +45,8 @@
 }
 
 .post-directory .toc-item {
-    line-height: 1.5;
-    margin: 4px 0;
+    line-height: 1.4;
+    margin: 5px 0;
 }
 
 .post-directory a.jumper {
@@ -54,9 +54,8 @@
     padding: 2px 8px 2px 0;
     text-decoration: none;
     color: #57606a;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    white-space: normal;
+    overflow-wrap: break-word;
     transition: color 0.15s ease;
 }
 
