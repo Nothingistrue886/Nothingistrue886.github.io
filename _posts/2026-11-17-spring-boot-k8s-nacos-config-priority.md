@@ -77,7 +77,7 @@ java -javaagent:/opt/skywalking/agent/skywalking-agent.jar -Dskywalking.agent.se
 3. **按 Key 穿透合并 vs 列表整体覆盖**：
    普通键值对可以把这 6 层看作 **6 张叠在一起的半透明图层**——只要上面 1~5 层没写某个 Key（比如 Nacos 里没配 `logging.level`），就会一路往下穿透到第 6 层 `application.yml` 读取默认值。但**数组 / List 类型的配置**（如 `items[0]`、`items[1]`）除外，Spring Boot 对列表是按整体覆盖的，高优先级只要配了同名列表，低优先级的整个列表都会被替掉 [1]。
 
-# 三、为什么 `-DSPRING_PROFILES_ACTIVE` 失效，`-DNACOS_*` 却生效
+# 三、同样是 `-D`，为什么结果不同
 
 Spring 绑定配置时分两步：**先按属性源优先级找到第一个命中的配置源（PropertySource），再对命中的属性值做占位符解析（Placeholder Resolution）**。同样写在 `JAVA_OPTS` 里的两个 `-D` 结果不同，原因就在这两步的落点不一样：
 
@@ -99,14 +99,14 @@ Spring 绑定配置时分两步：**先按属性源优先级找到第一个命�
                           【结果：替换成功，连上目标 Nacos】
 ```
 
-## 1. 为什么 `-DSPRING_PROFILES_ACTIVE=prod` 改不掉环境
+## 1. 为什么改不掉 Profile
 
 假设拿了一个 `dev` 镜像（镜像内 `app_profile=dev`），想在 `JAVA_OPTS` 里加 `-DSPRING_PROFILES_ACTIVE=prod` 切到生产配置：
 
 - 除了被第 1 名 `--spring.profiles.active=dev` 直接截住，`-DSPRING_PROFILES_ACTIVE` 本身在第 2 名也不会直接生效：Spring 原生识别的 JVM 系统属性名是小写的 `-Dspring.profiles.active`，大写的 `SPRING_PROFILES_ACTIVE` 原生是给第 3 名操作系统环境变量做宽松绑定用的。写进 `JAVA_OPTS` 的大写形式只能靠底包 `application.yml` 里的 `${SPRING_PROFILES_ACTIVE:local}` 中转，而底包已被第 1 名压住；哪怕换成标准小写的 `-Dspring.profiles.active=prod`，它也只排在第 2 名，依然盖不住第 1 名的命令行参数。
 - **解决办法**：不要在 `JAVA_OPTS` 里加 `-DSPRING_PROFILES_ACTIVE`。正道是构建并部署对应环境的 `prod` 镜像；临时必须在容器平台切换环境时，去容器环境变量 `env:` 里覆盖启动脚本读取的 `app_profile: prod`，让第 1 名 `--spring.profiles.active=$app_profile` 本身变成 `prod`。
 
-## 2. 为什么 `-DNACOS_SERVER_ADDR` 和 `-DNACOS_NAMESPACE` 能生效
+## 2. `-DNACOS_*` 为什么能生效
 
 看一眼 `application-prod.yml`（第 5 名）里的写法 [3]：
 
@@ -135,7 +135,7 @@ spring:
 - **跨环境混用镜像与参数**：
   部署 `dev` 镜像（加载 `application-dev.yml`）但在 `JAVA_OPTS` 里配了生产的 `-DNACOS_SERVER_ADDR` 和 `-DNACOS_NAMESPACE` 时，只要 `application-dev.yml` 用的是同名 `${NACOS_*}` 占位符、没有把地址写死成字面量，第 2 名的 `-D` 就会把占位符全部替换掉，**应用依然会连上生产的 Nacos**。为了避免容器显示 `dev` 实际却连着 `prod` 造成误判，发版还是应该使用对应环境的镜像。
 
-# 四、为什么 `-Dlogging.level.root=info` 压不住 SQL `DEBUG`
+# 四、`root=info` 为什么压不住 SQL 日志
 
 在 `dev` 环境的 Nacos 里给业务包配了 `DEBUG` 日志，容器 `JAVA_OPTS` 里明明写了 `-Dlogging.level.root=info`（第 2 名，优先级高于第 4 名 Nacos），控制台却还是在刷 MyBatis SQL。原因是配置优先级只对**同一个 Key**生效，而日志框架遵循**「包路径越具体，优先级越高（子包覆盖父包）」**：
 
@@ -149,7 +149,7 @@ root (被 -D 设为 INFO)
 - 哪怕 Nacos 里没有写任何 `logging.level` 配置，由于**按 Key 穿透**，底层 `application.yml` 里遗留的 `com.example.order: DEBUG` 仍然会穿透生效。
 - **解决办法**：先确认 `DEBUG` 配在底包还是 Nacos——如果写死在底包 `application.yml` 里，直接删掉；如果配在 Nacos 里，直接在对应环境的 Nacos 控制台把该业务包或 Mapper 包调成 `INFO`（如 `logging.level.com.example.order.mapper: INFO`）。各环境日志级别统一收进 Nacos 后，Spring Cloud Alibaba 配合 Spring Cloud 的 `LoggingRebinder` 支持修改 `logging.level.*` 动态生效，排查问题时临时调成 `DEBUG`、查完调回即可，无需改包或重启。
 
-## 为什么别在 `JAVA_OPTS` 里放业务 `-D` 或 `-Dlogging`
+## 业务 `-D` 别放 `JAVA_OPTS`
 
 同样是 `-D` 参数，建议区分对待：
 

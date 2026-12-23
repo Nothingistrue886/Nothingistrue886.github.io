@@ -26,7 +26,7 @@ demo-start/src/main/resources/
 └── application-prod.yml   # Nacos 入口（prod 命名空间）
 ```
 
-## 1. `application.yml`：只放底座，不放环境配置
+## 1. `application.yml`：只放底座
 
 ```yaml
 # 示意，非生产完整实现
@@ -73,7 +73,7 @@ spring:
 
 我的做法是：`local` / `dev` 的地址和命名空间可以写默认值图省事，线上由容器平台注入覆盖；共享测试环境和生产环境的账号密码不写默认值（至少 `password` 不要写，只有本机独立的 Demo 可以例外）。线上通过容器环境变量或 K8s Secret 注入，本地在 IDEA 的环境变量里配置。
 
-# 二、本地连共享环境联调要注意什么
+# 二、本地连共享环境联调
 
 把 IDEA 的 `Active profiles` 改成 `dev`，本地拉到的配置就和 `dev` 环境完全一样，包括服务注册、MQ 消费组和定时任务。如果这时 `dev` 的 Pod 还在运行，会遇到几个问题。
 
@@ -89,7 +89,7 @@ spring:
 - 临时连多人共用的 `dev` 排查问题时，别停公共 Pod；如果项目提供了配置开关，就在 IDEA 启动参数里用 `-D` 关掉本地的服务注册、MQ 消费和定时任务，查完立刻停掉本地进程；
 - 确实需要调试消费逻辑时，使用独立的测试 Topic 和消费组。不要在同一个 Topic 上另起一个消费组，新消费组会收到同一条消息的副本，每条消息会被本地和远端各处理一遍，如果消费逻辑不是幂等的，就可能产生重复的副作用。
 
-# 三、多模块项目只在启动模块放配置文件
+# 三、配置只放启动模块
 
 多模块工程（如 `demo-web`、`demo-service`、`demo-start`）里，如果多个模块下都有 `application.yml`，打成 Fat Jar 后，一个会落在 `BOOT-INF/classes/`，其余的会被打进 `BOOT-INF/lib/*.jar` 里。
 
@@ -97,7 +97,7 @@ Spring Boot 加载 `classpath:/application.yml` 时调用的是 `getResource`，
 
 所以约定整个工程只在启动模块保留唯一一套 `application*.yml`，其他业务模块一律不放配置文件。
 
-# 四、`optional:nacos:` 去掉后的实际表现
+# 四、去掉 `optional:nacos:` 之后
 
 我的选择是默认去掉 `optional:`，模板里统一写 `nacos:xxx`。`optional:` 是 Spring Boot 原生前缀，表示这个配置源不存在时不终止启动 [1]；只有本地想脱离 Nacos 单机跑时才临时加上，日常不需要。
 
