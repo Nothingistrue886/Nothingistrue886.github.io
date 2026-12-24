@@ -1,6 +1,6 @@
 ---
 layout: post
-title: Nacos 删除配置后，@ConfigurationProperties 为什么还是旧值？
+title: Nacos 改配置能生效，删配置为什么不行？
 slug: nacos-delete-key-configuration-properties-stale-value
 categories: [Spring]
 description: 清理 Nacos 废弃配置后发现 @ConfigurationProperties 日志仍打印旧值，重启才变 null；结合 ConfigurationPropertiesRebinder 与 JavaBeanBinder 源码拆解刷新与原地重绑机制
